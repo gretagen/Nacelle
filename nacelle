@@ -115,7 +115,7 @@ case "$1" in
                  
 nacelle | Haliade declarative definition system and house management.
 
-Usage: nacelle [action] {category} [/path/to/file.lua] [option]
+Usage: nacelle [action] {category} [/path/to/file.lua] [--flags]
 
 Categories:
   house                  House management
