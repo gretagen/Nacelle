@@ -18,11 +18,50 @@ gen.name = "shepherd-services"
 -- Daemon argv mirrors the dinit-services definitions (which in turn mirror
 -- runit/OpenRC), so one service reads the same across inits.
 
+-- Packages that own a daemon ship their drop-in HERE instead of under
+-- /etc/shepherd.d, because /etc/shepherd.scm loads everything in that
+-- directory: a drop-in shipped there registers whether or not anyone
+-- declared it. Linking from here keeps the definition in the package and
+-- the service opt-in.
+local shepherd_provided = "/usr/lib/shepherd/services"
+
 local shepherd_dir = "/etc/shepherd.d"
 
 local function shepherd_is_pid1(sync)
   local comm = sync.read_file("/proc/1/comm") or ""
   return comm:match("^[^\n]+") == "shepherd"
+end
+
+-- Shared tail of the path: once the drop-in sits at its final path, load
+-- it live when shepherd really is PID 1. Kept in one place so the
+-- embedded-template path and the package-provided path cannot drift --
+-- the live-apply rules (load, then start or restart) are the subtle part
+-- and both callers need them to behave identically.
+-- place(path) returns true once the file is in position.
+local function apply_dropin(sync, svc, already, place)
+  sync.shell("mkdir -p " .. shepherd_dir)
+  local path = shepherd_dir .. "/" .. svc .. ".scm"
+  if not place(path) then
+    return false
+  end
+
+  -- Live-apply only when shepherd really is PID 1 (see header).
+  if not shepherd_is_pid1(sync) then
+    sync.vprint("shepherd is not PID 1: '%s' applies on next boot", svc)
+    return true
+  end
+  if not sync.shell("herd load root " .. path) then
+    return false
+  end
+  -- A freshly written drop-in is registered but not running yet; under
+  -- repower an already-known service is bounced so the new definition
+  -- actually takes over.
+  if not already then
+    return sync.shell("herd start " .. svc)
+  elseif sync.repower then
+    return sync.shell("herd restart " .. svc)
+  end
+  return true
 end
 
 -- Getty drop-in template (@NAME@/@ARGV@ placeholders): rendered text stays
@@ -160,32 +199,24 @@ function gen.plan(cfg, sync)
       -- already in place
     else
       local script = dropin_for(svc)
+      local provided = shepherd_provided .. "/" .. svc .. ".scm"
       if script then
         table.insert(changes, sync.change(already and "~" or "+", "shepherd-services", svc,
           already and "reapply: rewrite drop-in" or "write drop-in",
           function()
-            sync.shell("mkdir -p " .. shepherd_dir)
-            local path = shepherd_dir .. "/" .. svc .. ".scm"
-            if not sync.write_file(path, script) then
-              return false
-            end
-            -- Live-apply only when shepherd really is PID 1 (see header).
-            if not shepherd_is_pid1(sync) then
-              sync.vprint("shepherd is not PID 1: '%s' applies on next boot", svc)
-              return true
-            end
-            if not sync.shell("herd load root " .. path) then
-              return false
-            end
-            -- A freshly written drop-in is registered but not running yet;
-            -- under repower an already-known service is bounced so the new
-            -- definition actually takes over.
-            if not already then
-              return sync.shell("herd start " .. svc)
-            elseif sync.repower then
-              return sync.shell("herd restart " .. svc)
-            end
-            return true
+            return apply_dropin(sync, svc, already, function(path)
+              return sync.write_file(path, script)
+            end)
+          end))
+      elseif sync.read_file(provided) then
+        -- No embedded template: use the definition the owning package
+        -- ships under /usr/lib/shepherd/services.
+        table.insert(changes, sync.change(already and "~" or "+", "shepherd-services", svc,
+          already and "reapply: relink provided drop-in" or "link provided drop-in",
+          function()
+            return apply_dropin(sync, svc, already, function(path)
+              return sync.shell("ln -sfn " .. provided .. " " .. path)
+            end)
           end))
       else
         io.stderr:write("warning: shepherd-services: no shepherd template for '" .. svc .. "', skipping\n")

@@ -14,6 +14,13 @@ local runit_dir_for = function(svc)
   return svc
 end
 
+-- Packages that own a daemon ship their run script HERE instead of under
+-- /etc/service, because runsvdir -P /etc/service treats presence in that
+-- directory as enablement: a definition shipped there starts whether or
+-- not anyone declared it. Linking from here keeps the definition in the
+-- package, and the service opt-in.
+local runit_provided = "/usr/lib/runit/services"
+
 -- Full run scripts mirroring the templates shipped in /etc/service.
 -- Runit supervises foreground processes; never daemonize.
 local runit_scripts = {
@@ -145,7 +152,26 @@ function gen.plan(cfg, sync)
             return sync.shell("chmod +x " .. svc_dir .. "/run")
           end))
       else
-        io.stderr:write("warning: runit-services: no runit template for '" .. svc .. "', skipping\n")
+        -- No embedded template: fall back to a definition the owning
+        -- package ships under /usr/lib/runit/services/<name>.
+        local provided = runit_provided .. "/" .. dir
+        if sync.read_file(provided .. "/run") then
+          table.insert(changes, sync.change(already and "~" or "+", "runit-services", svc,
+            already and "reapply: relink provided runit service" or "link provided runit service",
+            function()
+              local dest = sv_dir .. "/" .. dir
+              -- An upgrade from a package that shipped the definition
+              -- straight into /etc/service leaves the directory behind:
+              -- zeta records files, not the directories it created, so a
+              -- real directory has to go before the link can take its
+              -- place (ln -sfn only shortens a symlink target, it does
+              -- not replace a directory).
+              local cmd = "if [ -d " .. dest .. " ] && [ ! -L " .. dest .. " ]; then rm -rf " .. dest .. "; fi"
+              return sync.shell(cmd .. " && ln -sfn " .. provided .. " " .. dest)
+            end))
+        else
+          io.stderr:write("warning: runit-services: no runit template for '" .. svc .. "', skipping\n")
+        end
       end
     end
   end
