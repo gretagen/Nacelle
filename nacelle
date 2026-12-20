@@ -49,8 +49,9 @@ case "$1" in
                 ;;
 
             system)
-                echo "Synchronizing system as $USER"
-                sleep 1
+                # The "Synchronizing system as $USER" echo and its sleep
+                # live in sync.lua now: the definition's rule phase prints
+                # before them, so one sync shows rules first, then sync.
                 if [ "$EUID" -ne 0 ]; then
                     echo "The nacelle needs superuser privileges to synchronize the system."
                     exit 1
@@ -136,6 +137,17 @@ Commands:
 
   see-enabled, enable-generator and disable-generator take {system|house},
   e.g. nacelle see-enabled house
+
+Definition rules (system; applied automatically before every sync,
+never shown in the plan, no confirmation of their own):
+  ["custom-generators"]  = { "pip", "flatpak" }
+                         zeta -Provide <name>-generator for each entry
+                         that is not installed yet; enable separately
+  ["enabled-generators"] = { "hostname", ..., "constructs", "pip" }
+                         authoritative ordered enable list; replaces the
+                         enable file when non-empty (missing generator
+                         files are dropped with a warning). Absent or
+                         empty leaves the enable file alone.
 
 Flags:
   --verbose              Print diagnostics (planner progress, file reads,

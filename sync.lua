@@ -7,10 +7,11 @@ if not LIB or LIB == "" then LIB = "/usr/lib/nacelle" end
 
 package.path = LIB .. "/?.lua;" .. LIB .. "/generators/?.lua;" .. package.path
 
--- Which generators run is decided by /etc/nacelle/enabled_system_generators.lua
--- (the system category's enable list; see plugins.lua, which owns it: the
--- house category has its own file). sync.lua does not own a list of its own.
-local enabled_generators = require("plugins").enabled_generators("system")
+-- Enable-list ownership lives in plugins.lua: sync.lua does not own a list
+-- of its own (the house category reads its own file through the same
+-- module). The list is read in the CLI block *after* the rule phase,
+-- because enabled-generators may rewrite it first.
+local plugins = require("plugins")
 
 local config = require("config")
 
@@ -154,20 +155,26 @@ end
 -- stable (it breaks ties on collection order), so this list is respected.
 local generators = {}
 
-
-sync.vprint("loading generators...")
-for _, name in ipairs(enabled_generators) do
-  local ok, gen = pcall(require, name)
-  if ok and type(gen) == "table" then
-    table.insert(generators, gen)
-    sync.vprint("  generator '%s' loaded", name)
-  else
-    -- always visible: a silently dropped generator would make the sync
-    -- report success while planning with a smaller set than the config asks
-    sync.eprint("generator '%s' failed to load: %s", name, tostring(gen))
+-- Require every enabled generator. Deferred into a function (instead of
+-- running at module scope) so the CLI block can apply the definition's
+-- rule phase first: enabled-generators may rewrite the enable file and
+-- custom-generators may install generator packages, and both change who
+-- is on this list.
+function sync.load_generators(names)
+  sync.vprint("loading generators...")
+  for _, name in ipairs(names) do
+    local ok, gen = pcall(require, name)
+    if ok and type(gen) == "table" then
+      table.insert(generators, gen)
+      sync.vprint("  generator '%s' loaded", name)
+    else
+      -- always visible: a silently dropped generator would make the sync
+      -- report success while planning with a smaller set than the config asks
+      sync.eprint("generator '%s' failed to load: %s", name, tostring(gen))
+    end
   end
+  sync.vprint("%d generators loaded", #generators)
 end
-sync.vprint("%d generators loaded", #generators)
 
 -- collect all changes
 function sync.collect(cfg)
@@ -189,7 +196,7 @@ function sync.collect(cfg)
       sync.eprint("planner '%s' crashed: %s", name, tostring(plans))
     end
   end
-  -- Group by type (+ before ~ before -) so a package swap installs the
+  -- Group by type (+ before ~ before -) so a construct swap installs the
   -- replacement before removing the original. Ties break on collection order:
   -- table.sort is not stable, so without an explicit tiebreaker the order
   -- within a group would be arbitrary and a subspace could be used before the
@@ -364,10 +371,110 @@ if arg and arg[0] and arg[0]:match("sync%.lua$") then
     io.stderr:write(RED .. "error: " .. RESET .. err .. "\n")
     os.exit(1)
   end
-  sync.vprint("config loaded: hostname=%s, timezone=%s, packages=%d/%d, services=%d/%d/%d",
+  sync.vprint("config loaded: hostname=%s, timezone=%s, constructs=%d/%d, services=%d/%d/%d",
     cfg.hostname, cfg.timezone,
-    #(cfg["packages-haliade"] or {}), #(cfg["packages-isolated"] or {}),
+    #(cfg["constructs-haliade"] or {}), #(cfg["constructs-isolated"] or {}),
     #(cfg["rc-services"] or {}), #(cfg["runit-services"] or {}), #(cfg["dinit-services"] or {}))
+
+  -- Rule phase: ["custom-generators"] and ["enabled-generators"] apply
+  -- here, before the plan exists, so they never show up as changes and
+  -- need no confirmation of their own. Detection first (both "Detected"
+  -- lines group together), then application, custom before enabled: the
+  -- provide has to land the generator file before the enable filter can
+  -- see it. Rules run whether or not the user confirms the plan below.
+  local custom = cfg["custom-generators"] or {}
+  local enabled_rule = cfg["enabled-generators"] or {}
+
+  local function rule_name(entry, section)
+    if type(entry) ~= "string" or not entry:match("^[%w][%w._-]*$") then
+      sync.eprint("%s: invalid generator name %q (letters, digits, '.', '_', '-', starting with a letter or digit)",
+        section, tostring(entry))
+      os.exit(1)
+    end
+    return entry
+  end
+
+  local provide_needed = {}
+  for _, entry in ipairs(custom) do
+    local name = rule_name(entry, "custom-generators")
+    local pkg = name .. "-generator"
+    -- package-based probe, not file-based: nix ships generators/nixpkgs.lua
+    -- under the package nix-generator, so a file check for nix.lua would
+    -- re-provide forever.
+    local meta = io.open("/var/db/zeta/constructs/" .. pkg .. "/meta.lua", "rb")
+    if meta then meta:close() else provide_needed[#provide_needed + 1] = name end
+  end
+
+  local desired, enabled_changed = nil, false
+  if #enabled_rule > 0 then
+    desired = {}
+    for _, entry in ipairs(enabled_rule) do
+      local name = rule_name(entry, "enabled-generators")
+      if plugins.resolves("system", name) then
+        desired[#desired + 1] = name
+      else
+        io.stderr:write("warning: generator '" .. name .. "' not found; skipped "
+          .. "(add it to custom-generators or install the construct shipping it)\n")
+      end
+    end
+    local current = plugins.enabled_source("system")
+    if #current ~= #desired then
+      enabled_changed = true
+    else
+      for i = 1, #desired do
+        if current[i] ~= desired[i] then
+          enabled_changed = true
+          break
+        end
+      end
+    end
+  end
+
+  if enabled_changed then
+    print('Detected changes in rule "enabled-generators"')
+  end
+  if #provide_needed > 0 then
+    print('Detected changes in rule "custom-generators"')
+  end
+  if enabled_changed or #provide_needed > 0 then
+    print("Applying rule change(s) now.")
+  end
+
+  for _, name in ipairs(provide_needed) do
+    if not sync.shell("zeta -Provide --pass --force " .. name .. "-generator") then
+      sync.eprint("custom-generators: zeta -Provide %s-generator failed", name)
+      os.exit(1)
+    end
+  end
+
+  if enabled_changed then
+    plugins.warn_order("system", desired)
+    local ok, err = plugins.write_enabled("system", desired)
+    if not ok then
+      sync.eprint("%s", tostring(err))
+      os.exit(1)
+    end
+  end
+
+  -- Always: drop enable-list names whose generator file is gone, so the
+  -- require loop below never sees them (a removed plugin used to print a
+  -- load error on every sync and sit in see-enabled as MISSING forever).
+  local removed, perr = plugins.prune_missing("system")
+  if not removed then
+    sync.eprint("%s", tostring(perr))
+    os.exit(1)
+  end
+  if #removed > 0 then
+    print(#removed .. " Generators are not found, removing them from the list.")
+    print("They will be added back automatically when recovered.")
+  end
+
+  -- Moved from the launcher (which used to echo before exec): printed here
+  -- so the rule messages above land before it, matching the one-sync flow.
+  print("Synchronizing system as " .. (os.getenv("USER") or "?"))
+  os.execute("sleep 1")
+
+  sync.load_generators(plugins.enabled_generators("system"))
 
   local changes = sync.collect(cfg)
   sync.summary(changes)

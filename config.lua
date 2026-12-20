@@ -18,8 +18,21 @@ local base_defaults = {
     serial_speed = 115200,
   },
 
-  ["packages-haliade"]  = {},
-  ["packages-isolated"] = {},
+  ["constructs-haliade"]  = {},
+  ["constructs-isolated"] = {},
+
+  -- Declarative sync rules, applied before the plan (never shown in it):
+  --   ["custom-generators"]  = { "pip", "flatpak" }
+  --     runs `zeta -Provide <name>-generator` for each entry that is not
+  --     installed yet; enabling stays the job of enabled-generators
+  --   ["enabled-generators"] = { "hostname", ..., "constructs", "pip" }
+  --     authoritative, ordered enable list: when non-empty it replaces
+  --     /etc/nacelle/enabled_system_generators.lua every sync. Names whose
+  --     generator file is missing are dropped with a warning. Absent or
+  --     empty means the rule is inactive and the enable file stays as-is.
+  ["custom-generators"]  = {},
+  ["enabled-generators"] = {},
+
   subspaces = {},
   modules   = {},
   init      = "openrc",
@@ -50,7 +63,8 @@ local base_schema = {
   root_partuuid = "string", kernel_cmdline = "string",
   environment = "table",
   boot = "table", init = "string",
-  ["packages-haliade"] = "table", ["packages-isolated"] = "table",
+  ["constructs-haliade"] = "table", ["constructs-isolated"] = "table",
+  ["custom-generators"] = "table", ["enabled-generators"] = "table",
   subspaces = "table", modules = "table", users = "table",
   ["rc-services"] = "table", ["runit-services"] = "table", ["dinit-services"] = "table",
   ["sysmd-services"] = "table",
