@@ -1,13 +1,14 @@
 local gen = {}
-gen.name = "packages-isolated"
+gen.name = "constructs-isolated"
 
--- Isolated packages live in their own store (/zeta/reserve/<pkg>-<version>)
--- and are tracked by zeta under /var/db/zeta/isolated. Declarative state is
--- kept apart from the normal packages list in /var/db/declared-isolated so
--- the two generators never see each other's entries.
+-- Declarative state lives under /var/db/declared-isolated (one empty file per
+-- construct), its own directory so the constructs generator never sees these
+-- entries as "declared but no longer wanted" and deletes them. Imperative
+-- providence tracked by zeta under /var/db/zeta/isolated (isolated stores at
+-- /zeta/reserve/<pkg>-<version>) are never touched: the config only owns what
+-- it declares.
 
 local DECLARED_DIR = "/var/db/declared-isolated"
-local ZETA_ISOLATED_DIR = "/var/db/zeta/isolated"
 
 local function shquote(s)
   if s:match("^[%w%._+-]+$") then return s end
@@ -18,15 +19,16 @@ local function valid_name(pkg)
   return pkg:match("^[A-Za-z0-9][A-Za-z0-9._+-]*$") ~= nil
 end
 
--- repower rebuild for one isolated package: -Solve rebuilds its reserved
--- store in place (--isolate semantics), then -ReProvide reinstalls it there.
+-- repower rebuild for one isolated package: repair its direct dependents with
+-- -Solve --isolate, which rebuilds the whole reserved store instead, then
+-- reinstall the construct itself with -ReProvide --isolate.
 local function rebuild(s, q)
   if not s.shell("zeta -Solve --pass --isolate " .. q) then
-    io.stderr:write("warning: " .. q .. ": zeta -Solve --isolate failed\n")
+    io.stderr:write("warning: " .. q .. ": zeta -Solve failed\n")
     return false
   end
   if not s.shell("zeta -ReProvide --pass --force --isolate " .. q) then
-    io.stderr:write("warning: " .. q .. ": zeta -ReProvide --isolate failed\n")
+    io.stderr:write("warning: " .. q .. ": zeta -ReProvide failed\n")
     return false
   end
   return true
@@ -36,7 +38,8 @@ local function list_dir(sync, dir)
   local seen = {}
   local out = sync.shell_output("ls -1 " .. shquote(dir))
   for line in (out .. "\n"):gmatch("([^\n]+)") do
-    if line ~= "" and valid_name(line) then
+    if line ~= "" and line ~= "constructs" and line ~= "dependents"
+      and line ~= "isolated" and valid_name(line) then
       seen[line] = true
     end
   end
@@ -45,29 +48,29 @@ end
 
 function gen.plan(cfg, sync)
   local changes = {}
-  local desired_list = cfg["packages-isolated"] or {}
+  local desired_list = cfg["constructs-isolated"] or {}
 
   local declared = list_dir(sync, DECLARED_DIR)
-  local tracked = list_dir(sync, ZETA_ISOLATED_DIR)
+  local tracked = list_dir(sync, "/var/db/zeta/isolated")
 
   local desired = {}
   for _, pkg in ipairs(desired_list) do
     if valid_name(pkg) then
       desired[pkg] = true
     else
-      io.stderr:write("warning: skipping invalid package name '" .. tostring(pkg) .. "'\n")
+      io.stderr:write("warning: skipping invalid construct name '" .. tostring(pkg) .. "'\n")
     end
   end
 
-  -- install declared isolated packages that are not yet owned by config
+  -- install declared packages that are not yet owned by config
   for _, pkg in ipairs(desired_list) do
     if desired[pkg] and not declared[pkg] then
-      table.insert(changes, sync.change("+", "packages-isolated", pkg, nil,
+      table.insert(changes, sync.change("+", "constructs-isolated", pkg, nil,
         function(_, s)
           local q = shquote(pkg)
           if not tracked[pkg] then
             if not s.shell("zeta -Provide --pass --force --isolate " .. q) then
-              io.stderr:write("warning: '" .. pkg .. "': not found, network error, or build failure\n")
+              io.stderr:write("warning: '" .. pkg .. "': not found, network error, install failure, or nonexistent\n")
               return false
             end
           elseif sync.repower then
@@ -81,19 +84,22 @@ function gen.plan(cfg, sync)
     end
   end
 
-  -- repower: rebuild every declared isolated package (see packages.lua)
+  -- repower: rebuild every declared package: repair its direct dependencies
+  -- with -Solve, then reinstall the package itself with -ReProvide. This is
+  -- the zeta equivalent of nixos-rebuild switch, and it is what makes a
+  -- converged run produce changes instead of "already synchronized".
   if sync.repower then
     for _, pkg in ipairs(desired_list) do
       if desired[pkg] and declared[pkg] then
         local q = shquote(pkg)
-        table.insert(changes, sync.change("~", "packages-isolated", pkg,
+        table.insert(changes, sync.change("~", "constructs-isolated", pkg,
           "rebuild: zeta -Solve --isolate, then -ReProvide --isolate",
           function(_, s) return rebuild(s, q) end))
       end
     end
   end
 
-  -- remove declared isolated packages that are no longer desired
+  -- remove declared packages that are no longer desired
   local undeclared = {}
   for pkg in pairs(declared) do
     if not desired[pkg] then undeclared[#undeclared + 1] = pkg end
@@ -101,7 +107,7 @@ function gen.plan(cfg, sync)
   table.sort(undeclared)
 
   for _, pkg in ipairs(undeclared) do
-    table.insert(changes, sync.change("-", "packages-isolated", pkg, nil,
+    table.insert(changes, sync.change("-", "constructs-isolated", pkg, nil,
       function(_, s)
         if tracked[pkg] then
           if not s.shell("zeta -Delete --pass --force --isolate " .. shquote(pkg)) then

@@ -1,13 +1,13 @@
 local gen = {}
-gen.name = "packages-thirdparty"
+gen.name = "constructs-hunfree"
 
--- Declarative state lives under /var/db/declared-thirdparty (one empty file
--- per package), its own directory so the packages generator never sees these
+-- Declarative state lives under /var/db/declared-hunfree (one empty file per
+-- construct), its own directory so the constructs generator never sees these
 -- entries as "declared but no longer wanted" and deletes them. Imperative
--- installs tracked by zeta under /var/db/zeta/packages are never touched: the
--- config only owns what it declares.
+-- providence tracked by zeta under /var/db/zeta/constructs are never touched:
+-- the config only owns what it declares.
 
-local DECLARED_DIR = "/var/db/declared-thirdparty"
+local DECLARED_DIR = "/var/db/declared-hunfree"
 
 local function shquote(s)
   if s:match("^[%w%._+-]+$") then return s end
@@ -18,14 +18,14 @@ local function valid_name(pkg)
   return pkg:match("^[A-Za-z0-9][A-Za-z0-9._+-]*$") ~= nil
 end
 
--- repower rebuild for one package: repair its direct dependencies with
--- -Solve, then reinstall the package itself with -ReProvide.
+-- repower rebuild for one package: repair its direct dependents with
+-- -Solve, then reinstall the construct itself with -ReProvide.
 local function rebuild(s, q)
-  if not s.shell("zeta -Solve --pass --trust-thirdparty " .. q) then
+  if not s.shell("zeta -Solve --pass --allow-heavy-and-proprietaryslop " .. q) then
     io.stderr:write("warning: " .. q .. ": zeta -Solve failed\n")
     return false
   end
-  if not s.shell("zeta -ReProvide --pass --force --trust-thirdparty " .. q) then
+  if not s.shell("zeta -ReProvide --pass --force --allow-heavy-and-proprietaryslop " .. q) then
     io.stderr:write("warning: " .. q .. ": zeta -ReProvide failed\n")
     return false
   end
@@ -36,7 +36,7 @@ local function list_dir(sync, dir)
   local seen = {}
   local out = sync.shell_output("ls -1 " .. shquote(dir))
   for line in (out .. "\n"):gmatch("([^\n]+)") do
-    if line ~= "" and line ~= "packages" and line ~= "dependencies" and valid_name(line) then
+    if line ~= "" and line ~= "constructs" and line ~= "dependents" and valid_name(line) then
       seen[line] = true
     end
   end
@@ -45,29 +45,29 @@ end
 
 function gen.plan(cfg, sync)
   local changes = {}
-  local desired_list = cfg["packages-thirdparty"] or {}
+  local desired_list = cfg["constructs-hunfree"] or {}
 
   local declared = list_dir(sync, DECLARED_DIR)
-  local tracked = list_dir(sync, "/var/db/zeta/packages")
+  local tracked = list_dir(sync, "/var/db/zeta/constructs")
 
   local desired = {}
   for _, pkg in ipairs(desired_list) do
     if valid_name(pkg) then
       desired[pkg] = true
     else
-      io.stderr:write("warning: skipping invalid package name '" .. tostring(pkg) .. "'\n")
+      io.stderr:write("warning: skipping invalid construct name '" .. tostring(pkg) .. "'\n")
     end
   end
 
   -- install declared packages that are not yet owned by config
   for _, pkg in ipairs(desired_list) do
     if desired[pkg] and not declared[pkg] then
-      table.insert(changes, sync.change("+", "packages-thirdparty", pkg, nil,
+      table.insert(changes, sync.change("+", "constructs-hunfree", pkg, nil,
         function(_, s)
           local q = shquote(pkg)
           if not tracked[pkg] then
-            if not s.shell("zeta -Provide --pass --force --trust-thirdparty " .. q) then
-              io.stderr:write("warning: '" .. pkg .. "': not found, network error, or build failure\n")
+            if not s.shell("zeta -Provide --pass --force --allow-heavy-and-proprietaryslop " .. q) then
+              io.stderr:write("warning: '" .. pkg .. "': not found, network error, install failure, or nonexistent\n")
               return false
             end
           elseif sync.repower then
@@ -89,7 +89,7 @@ function gen.plan(cfg, sync)
     for _, pkg in ipairs(desired_list) do
       if desired[pkg] and declared[pkg] then
         local q = shquote(pkg)
-        table.insert(changes, sync.change("~", "packages-thirdparty", pkg,
+        table.insert(changes, sync.change("~", "constructs-hunfree", pkg,
           "rebuild: zeta -Solve, then -ReProvide",
           function(_, s) return rebuild(s, q) end))
       end
@@ -104,7 +104,7 @@ function gen.plan(cfg, sync)
   table.sort(undeclared)
 
   for _, pkg in ipairs(undeclared) do
-    table.insert(changes, sync.change("-", "packages-thirdparty", pkg, nil,
+    table.insert(changes, sync.change("-", "constructs-hunfree", pkg, nil,
       function(_, s)
         if tracked[pkg] then
           if not s.shell("zeta -Delete --pass --force " .. shquote(pkg)) then
